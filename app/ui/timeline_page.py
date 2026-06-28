@@ -64,9 +64,12 @@ class TimelinePage(QWidget):
         top.addWidget(screenshot_btn)
         top.addWidget(delete_btn)
 
-        self.table = QTableWidget(0, 9)
+        self.table = QTableWidget(0, 10)
         self.table.setHorizontalHeaderLabels(
-            ["开始", "结束", "应用", "项目", "类型", "任务", "结果", "分析方式", "置信度"]
+            [
+                "开始", "结束", "应用", "项目", "项目类型",
+                "工作类型", "任务", "结果", "分析方式", "置信度",
+            ]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -74,8 +77,8 @@ class TimelinePage(QWidget):
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.Stretch)
         header.setSectionResizeMode(6, QHeaderView.Stretch)
+        header.setSectionResizeMode(7, QHeaderView.Stretch)
         self.table.doubleClicked.connect(self.edit_selected)
 
         self.summary_label = QLabel()
@@ -102,6 +105,7 @@ class TimelinePage(QWidget):
                 event.end_time.strftime("%H:%M"),
                 event.application,
                 event.project,
+                event.project_type,
                 event.activity_type,
                 event.task,
                 event.result,
@@ -111,7 +115,7 @@ class TimelinePage(QWidget):
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 tooltip = value
-                if col == 7 and event.analysis_error:
+                if col == 8 and event.analysis_error:
                     tooltip = f"{value}\n\n失败原因：{event.analysis_error}"
                 item.setToolTip(tooltip)
                 self.table.setItem(row, col, item)
@@ -128,6 +132,7 @@ class TimelinePage(QWidget):
             start_time=values["start_time"],
             end_time=values["end_time"],
             project=str(values["project"]),
+            project_type=str(values["project_type"]),
             activity_type=str(values["activity_type"]),
             task=str(values["task"]),
             result=str(values["result"]),
@@ -148,6 +153,7 @@ class TimelinePage(QWidget):
         self.event_service.update_from_user(
             event.id,
             project=str(values["project"]),
+            project_type=str(values["project_type"]),
             activity_type=str(values["activity_type"]),
             task=str(values["task"]),
             action=str(values["action"]),

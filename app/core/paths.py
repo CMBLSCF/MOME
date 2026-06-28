@@ -38,5 +38,9 @@ def settings_path() -> Path:
     return data_dir() / "settings.json"
 
 
+def prompts_path() -> Path:
+    return data_dir() / "prompts.json"
+
+
 def log_path() -> Path:
     return data_dir() / "worklog_agent.log"

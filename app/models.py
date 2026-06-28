@@ -25,6 +25,7 @@ class WindowInfo:
 @dataclass(slots=True)
 class AnalysisResult:
     project: str = "未分类"
+    project_type: str = "未识别"
     activity_type: str = "其他"
     task: str = "无法确定"
     action: str = ""
@@ -46,6 +47,7 @@ class WorkEvent:
     project: str
     activity_type: str
     task: str
+    project_type: str = "未识别"
     action: str = ""
     result: str = ""
     blocker: str = ""

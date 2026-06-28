@@ -122,6 +122,7 @@ class CaptureService:
                 process_name=window.process_name,
                 window_title=window.title,
                 project=analysis.project,
+                project_type=analysis.project_type,
                 activity_type=analysis.activity_type,
                 task=analysis.task,
                 action=analysis.action,

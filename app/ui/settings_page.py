@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QThreadPool, Signal
+from PySide6.QtCore import QThreadPool, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -21,6 +22,7 @@ from app.analyzers.compatible_provider import OpenAICompatibleClient
 from app.analyzers.providers import PROVIDER_PRESETS, get_provider_preset
 from app.core.config import AppConfig, ConfigStore
 from app.core.credentials import PROVIDER_ENV_VARS, get_api_key, set_api_key
+from app.core.prompt_store import PromptStore
 from app.ui.workers import FunctionWorker
 
 
@@ -108,10 +110,16 @@ class SettingsPage(QWidget):
         self.active_config_label.setStyleSheet("color: #0f766e; font-weight: 600;")
 
         warning = QLabel(
-            "只有模型支持图片、并明确勾选截图上传授权后，截图才会离开本机；"
-            "否则仍使用本地规则提取工作事件。文本日报可以由所选云端模型总结。"
+            "使用云端模型时，应用名称、进程名称和窗口标题会发送给模型，用于识别项目、"
+            "项目类型和工作内容。只有模型支持图片且明确勾选截图上传授权后，截图才会离开本机。"
         )
         warning.setWordWrap(True)
+
+        self.open_prompts_btn = QPushButton("打开提示词与输出格式文件")
+        self.open_prompts_btn.setToolTip(
+            "打开用户数据目录中的 prompts.json。保存后，下一次分析或生成报告立即生效。"
+        )
+        self.open_prompts_btn.clicked.connect(self.open_prompt_file)
 
         llm_box = QGroupBox("模型")
         llm_form = QFormLayout(llm_box)
@@ -125,6 +133,7 @@ class SettingsPage(QWidget):
         llm_form.addRow("当前生效配置", self.active_config_label)
         llm_form.addRow(self.provider_note)
         llm_form.addRow(self.key_hint)
+        llm_form.addRow("提示词配置", self.open_prompts_btn)
         llm_form.addRow(warning)
 
         self.excluded_processes = QPlainTextEdit()
@@ -290,6 +299,14 @@ class SettingsPage(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "清除失败", str(exc))
 
+    def open_prompt_file(self) -> None:
+        try:
+            path = PromptStore().ensure_file()
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                raise RuntimeError(f"系统无法打开文件：{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "打开失败", str(exc))
+
     def load(self) -> None:
         config = self.config_store.load()
         self._loading = True
@@ -336,14 +353,14 @@ class SettingsPage(QWidget):
             and config.llm_supports_vision
         )
         if config.llm_provider == "local":
-            self.active_config_label.setText("本地规则；截图不会调用云端模型。")
+            self.active_config_label.setText("本地规则；工作事件和报告均不调用云端模型。")
         elif config.cloud_image_upload_enabled and config.llm_supports_vision:
             self.active_config_label.setText(
-                f"{preset.label} / {config.llm_model}；截图分析和文本总结均使用云端模型。"
+                f"{preset.label} / {config.llm_model}；窗口元数据、截图分析和文本总结均使用云端模型。"
             )
         else:
             self.active_config_label.setText(
-                f"{preset.label} / {config.llm_model}；仅文本总结使用云端，截图仍由本地规则分析。"
+                f"{preset.label} / {config.llm_model}；窗口元数据分析和文本总结使用云端，截图不上传。"
             )
 
     def save(self) -> None:

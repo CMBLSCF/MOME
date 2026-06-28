@@ -19,6 +19,7 @@ class EventService:
         task: str,
         result: str = "",
         blocker: str = "",
+        project_type: str = "未识别",
     ) -> int:
         if end_time < start_time:
             start_time, end_time = end_time, start_time
@@ -30,6 +31,7 @@ class EventService:
             process_name="manual",
             window_title="",
             project=project.strip() or "未分类",
+            project_type=project_type.strip() or "未识别",
             activity_type=activity_type.strip() or "其他",
             task=task.strip() or "未命名工作",
             result=result.strip(),
@@ -49,10 +51,12 @@ class EventService:
         action: str,
         result: str,
         blocker: str,
+        project_type: str = "未识别",
     ) -> None:
         self.db.update_event(
             event_id,
             project=project.strip() or "未分类",
+            project_type=project_type.strip() or "未识别",
             activity_type=activity_type.strip() or "其他",
             task=task.strip() or "未命名工作",
             action=action.strip(),

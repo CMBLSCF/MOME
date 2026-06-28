@@ -37,6 +37,8 @@ class EventDialog(QDialog):
         self.end_edit.setDateTime(now)
 
         self.project_edit = QLineEdit()
+        self.project_type_edit = QLineEdit()
+        self.project_type_edit.setPlaceholderText("可由 AI 自动识别，也可手动修正")
         self.type_combo = QComboBox()
         self.type_combo.addItems(ACTIVITY_TYPES)
         self.task_edit = QLineEdit()
@@ -48,6 +50,7 @@ class EventDialog(QDialog):
         form.addRow("开始时间", self.start_edit)
         form.addRow("结束时间", self.end_edit)
         form.addRow("所属项目", self.project_edit)
+        form.addRow("项目类型", self.project_type_edit)
         form.addRow("工作类型", self.type_combo)
         form.addRow("任务内容", self.task_edit)
         form.addRow("执行动作", self.action_edit)
@@ -66,6 +69,7 @@ class EventDialog(QDialog):
             self.start_edit.setDateTime(QDateTime(event.start_time))
             self.end_edit.setDateTime(QDateTime(event.end_time))
             self.project_edit.setText(event.project)
+            self.project_type_edit.setText(event.project_type)
             index = self.type_combo.findText(event.activity_type)
             if index < 0:
                 self.type_combo.addItem(event.activity_type)
@@ -81,6 +85,7 @@ class EventDialog(QDialog):
             "start_time": self.start_edit.dateTime().toPython(),
             "end_time": self.end_edit.dateTime().toPython(),
             "project": self.project_edit.text(),
+            "project_type": self.project_type_edit.text(),
             "activity_type": self.type_combo.currentText(),
             "task": self.task_edit.text(),
             "action": self.action_edit.toPlainText(),

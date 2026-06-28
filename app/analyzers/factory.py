@@ -24,14 +24,16 @@ def _remote_settings(config: AppConfig) -> tuple[str, str, str, str, int] | None
 
 def create_activity_analyzer(config: AppConfig) -> ActivityAnalyzer:
     settings = _remote_settings(config)
-    if (
-        settings
-        and config.cloud_image_upload_enabled
-        and config.llm_supports_vision
-    ):
+    if settings:
         from app.analyzers.compatible_provider import CompatibleActivityAnalyzer
 
-        return CompatibleActivityAnalyzer(*settings)
+        return CompatibleActivityAnalyzer(
+            *settings,
+            include_image=(
+                config.cloud_image_upload_enabled
+                and config.llm_supports_vision
+            ),
+        )
     return LocalActivityAnalyzer(config)
 
 

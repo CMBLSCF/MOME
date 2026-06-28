@@ -57,6 +57,7 @@ class LocalActivityAnalyzer(ActivityAnalyzer):
             evidence.append(f"窗口标题：{title}")
         return AnalysisResult(
             project=self._project_from_rules(window),
+            project_type="未识别",
             activity_type=activity_type,
             task=task,
             action=action,
@@ -72,16 +73,19 @@ class LocalReportSummarizer(ReportSummarizer):
         if not events:
             return "# 工作总结\n\n所选时间范围内没有可用的工作记录。"
 
-        grouped: dict[str, list[WorkEvent]] = defaultdict(list)
+        grouped: dict[tuple[str, str], list[WorkEvent]] = defaultdict(list)
         for event in events:
-            grouped[event.project or "未分类"].append(event)
+            grouped[(event.project_type or "未识别", event.project or "未分类")].append(event)
 
         total = sum((event.end_time - event.start_time for event in events), timedelta())
         lines = [f"# {report_type}", "", f"> 记录 {len(events)} 项工作活动，累计约 {self._duration(total)}。", ""]
         lines.append("## 一、工作进展")
         lines.append("")
-        for project, project_events in grouped.items():
-            lines.append(f"### {project}")
+        for (project_type, project), project_events in grouped.items():
+            if project_type and project_type != "未识别":
+                lines.append(f"### {project_type}｜{project}")
+            else:
+                lines.append(f"### {project}")
             seen: set[str] = set()
             for event in project_events:
                 item = event.task.strip() or event.action.strip() or "未命名工作"

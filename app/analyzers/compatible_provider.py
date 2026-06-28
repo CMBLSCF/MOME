@@ -10,20 +10,8 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 from app.analyzers.base import ActivityAnalyzer, ReportSummarizer
+from app.core.prompt_store import PromptStore
 from app.models import AnalysisResult, WindowInfo, WorkEvent
-
-ACTIVITY_PROMPT = """你是个人工作日志提取助手。根据屏幕截图、应用名称和窗口标题，提取用户当前明确正在进行的工作。
-规则：
-1. 只能使用画面和元数据中可确认的信息，不得虚构成果。
-2. 无法确认时填写“无法确定”，result 留空。
-3. 发现密码、支付、身份信息、私人聊天等敏感内容时，将 sensitive 设为 true。
-4. 输出一个 JSON 对象，不要输出 Markdown、解释或代码围栏。
-字段：project, activity_type, task, action, result, blocker, confidence, sensitive, evidence。
-activity_type 从：代码开发、实验运行、文档编写、资料阅读、数据分析、会议沟通、邮件处理、项目管理、问题排查、其他 中选择。
-confidence 为 0 到 1；evidence 为字符串数组。"""
-
-REPORT_PROMPT = """你是工作汇报助手。请把结构化工作事件整理成可直接向上级汇报的中文报告。
-要求：突出完成事项、可确认结果、当前进度、问题风险和下一步计划；不要把“打开某软件”当作成果；不得虚构指标或完成状态；合并重复记录；使用 Markdown。"""
 
 
 class OpenAICompatibleClient:
@@ -63,8 +51,7 @@ class OpenAICompatibleClient:
         try:
             response = self.client.chat.completions.create(**request)
         except Exception as exc:
-            # A few compatible/reasoning endpoints reject temperature. Retry once
-            # without it while preserving all other request fields.
+            # Some compatible/reasoning endpoints reject temperature.
             if "temperature" not in str(exc).lower():
                 raise
             request.pop("temperature", None)
@@ -76,16 +63,10 @@ class OpenAICompatibleClient:
 
     def test_connection(self) -> str:
         text = self.chat(
-            [
-                {
-                    "role": "user",
-                    "content": "请只回复：连接成功",
-                }
-            ],
+            [{"role": "user", "content": "请只回复：连接成功"}],
             temperature=0,
         )
         return text or "连接成功"
-
 
     def test_vision(self) -> str:
         image = Image.new("RGB", (96, 64), "white")
@@ -139,9 +120,14 @@ class CompatibleActivityAnalyzer(ActivityAnalyzer):
         base_url: str,
         provider_name: str,
         timeout_seconds: int = 90,
+        *,
+        include_image: bool = True,
+        prompt_store: PromptStore | None = None,
     ) -> None:
         self.model = model.strip()
         self.provider_name = provider_name
+        self.include_image = bool(include_image)
+        self.prompt_store = prompt_store or PromptStore()
         self.remote = OpenAICompatibleClient(
             api_key=api_key,
             model=model,
@@ -151,33 +137,37 @@ class CompatibleActivityAnalyzer(ActivityAnalyzer):
         )
 
     def analyze(self, screenshot_path: Path, window: WindowInfo) -> AnalysisResult:
-        encoded = base64.b64encode(screenshot_path.read_bytes()).decode("ascii")
         metadata = (
             f"应用：{window.application}\n"
             f"进程：{window.process_name}\n"
             f"窗口标题：{window.title}"
         )
+        user_content: str | list[dict[str, Any]]
+        if self.include_image:
+            encoded = base64.b64encode(screenshot_path.read_bytes()).decode("ascii")
+            user_content = [
+                {"type": "text", "text": metadata},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                },
+            ]
+        else:
+            user_content = (
+                f"以下仅包含活动窗口元数据，没有上传截图。请仅据此判断：\n{metadata}"
+            )
+
         text = self.remote.chat(
             [
-                {"role": "system", "content": ACTIVITY_PROMPT},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": metadata},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:image/jpeg;base64,{encoded}"
-                            },
-                        },
-                    ],
-                },
+                {"role": "system", "content": self.prompt_store.activity_prompt()},
+                {"role": "user", "content": user_content},
             ],
             temperature=0.1,
         )
         payload = self._parse_json(text)
         return AnalysisResult(
             project=str(payload.get("project") or "未分类")[:100],
+            project_type=str(payload.get("project_type") or "未识别")[:60],
             activity_type=str(payload.get("activity_type") or "其他")[:30],
             task=str(payload.get("task") or "无法确定")[:300],
             action=str(payload.get("action") or "")[:500],
@@ -185,7 +175,11 @@ class CompatibleActivityAnalyzer(ActivityAnalyzer):
             blocker=str(payload.get("blocker") or "")[:500],
             confidence=max(0.0, min(1.0, float(payload.get("confidence", 0.3)))),
             sensitive=bool(payload.get("sensitive", False)),
-            evidence=[str(x)[:300] for x in payload.get("evidence", []) if str(x).strip()][:10],
+            evidence=[
+                str(item)[:300]
+                for item in payload.get("evidence", [])
+                if str(item).strip()
+            ][:10],
         )
 
     @staticmethod
@@ -215,9 +209,12 @@ class CompatibleReportSummarizer(ReportSummarizer):
         base_url: str,
         provider_name: str,
         timeout_seconds: int = 90,
+        *,
+        prompt_store: PromptStore | None = None,
     ) -> None:
         self.model = model.strip()
         self.provider_name = provider_name
+        self.prompt_store = prompt_store or PromptStore()
         self.remote = OpenAICompatibleClient(
             api_key=api_key,
             model=model,
@@ -232,7 +229,8 @@ class CompatibleReportSummarizer(ReportSummarizer):
                 "start": event.start_time.isoformat(timespec="minutes"),
                 "end": event.end_time.isoformat(timespec="minutes"),
                 "project": event.project,
-                "type": event.activity_type,
+                "project_type": event.project_type,
+                "activity_type": event.activity_type,
                 "task": event.task,
                 "action": event.action,
                 "result": event.result,
@@ -241,13 +239,15 @@ class CompatibleReportSummarizer(ReportSummarizer):
             }
             for event in events
         ]
+        system_prompt, report_format = self.prompt_store.report_prompts(report_type)
         user_prompt = (
-            f"报告类型：{report_type}\n"
-            f"工作事件：\n{json.dumps(data, ensure_ascii=False)}"
+            f"报告类型：{report_type}\n\n"
+            f"必须遵循的输出格式：\n{report_format}\n\n"
+            f"结构化工作事件：\n{json.dumps(data, ensure_ascii=False)}"
         )
         return self.remote.chat(
             [
-                {"role": "system", "content": REPORT_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.2,

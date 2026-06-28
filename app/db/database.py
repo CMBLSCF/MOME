@@ -11,7 +11,7 @@ from typing import Iterator
 from app.core.paths import database_path
 from app.models import WorkEvent
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class Database:
@@ -55,6 +55,7 @@ class Database:
                         process_name TEXT NOT NULL DEFAULT '',
                         window_title TEXT NOT NULL DEFAULT '',
                         project TEXT NOT NULL DEFAULT '未分类',
+                        project_type TEXT NOT NULL DEFAULT '未识别',
                         activity_type TEXT NOT NULL DEFAULT '其他',
                         task TEXT NOT NULL DEFAULT '无法确定',
                         action TEXT NOT NULL DEFAULT '',
@@ -98,6 +99,15 @@ class Database:
                     conn.execute("ALTER TABLE work_events ADD COLUMN analysis_error TEXT NOT NULL DEFAULT ''")
                 current = 2
 
+            if current < 3:
+                columns = {row['name'] for row in conn.execute('PRAGMA table_info(work_events)').fetchall()}
+                if 'project_type' not in columns:
+                    conn.execute(
+                        "ALTER TABLE work_events "
+                        "ADD COLUMN project_type TEXT NOT NULL DEFAULT '未识别'"
+                    )
+                current = 3
+
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', ?)",
                 (str(current),),
@@ -113,6 +123,7 @@ class Database:
             process_name=row["process_name"],
             window_title=row["window_title"],
             project=row["project"],
+            project_type=row["project_type"] if "project_type" in row.keys() else "未识别",
             activity_type=row["activity_type"],
             task=row["task"],
             action=row["action"],
@@ -138,10 +149,10 @@ class Database:
                 """
                 INSERT INTO work_events(
                     start_time, end_time, application, process_name, window_title,
-                    project, activity_type, task, action, result, blocker,
+                    project, project_type, activity_type, task, action, result, blocker,
                     screenshot_path, image_hash, confidence, sensitive, source, analyzer, analysis_error,
                     evidence_json, user_corrected, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event.start_time.isoformat(timespec="seconds"),
@@ -150,6 +161,7 @@ class Database:
                     event.process_name,
                     event.window_title,
                     event.project,
+                    event.project_type,
                     event.activity_type,
                     event.task,
                     event.action,
@@ -173,7 +185,7 @@ class Database:
     def update_event(self, event_id: int, **fields: object) -> None:
         allowed = {
             "start_time", "end_time", "application", "process_name", "window_title",
-            "project", "activity_type", "task", "action", "result", "blocker",
+            "project", "project_type", "activity_type", "task", "action", "result", "blocker",
             "screenshot_path", "image_hash", "confidence", "sensitive", "source",
             "analyzer", "analysis_error", "evidence_json", "user_corrected", "is_deleted",
         }
