@@ -157,14 +157,36 @@ class CompatibleActivityAnalyzer(ActivityAnalyzer):
                 f"以下仅包含活动窗口元数据，没有上传截图。请仅据此判断：\n{metadata}"
             )
 
-        text = self.remote.chat(
-            [
-                {"role": "system", "content": self.prompt_store.activity_prompt()},
-                {"role": "user", "content": user_content},
-            ],
-            temperature=0.1,
-        )
-        payload = self._parse_json(text)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.prompt_store.activity_prompt()},
+            {"role": "user", "content": user_content},
+        ]
+        text = self.remote.chat(messages, temperature=0.1)
+        try:
+            payload = self._parse_json(text)
+        except ValueError as first_error:
+            # Compatible providers occasionally prepend explanations, append a second
+            # object, or return an empty/non-JSON answer even when the HTTP request
+            # succeeds. Retry once with explicit correction context before allowing
+            # CaptureService to fall back to the local analyzer.
+            retry_messages = [
+                *messages,
+                {"role": "assistant", "content": text or "（空响应）"},
+                {
+                    "role": "user",
+                    "content": (
+                        "上一个回答无法解析。请重新输出且只输出一个合法 JSON 对象，"
+                        "不要 Markdown、代码围栏、解释文字或第二个 JSON。"
+                    ),
+                },
+            ]
+            retry_text = self.remote.chat(retry_messages, temperature=0)
+            try:
+                payload = self._parse_json(retry_text)
+            except ValueError as retry_error:
+                raise ValueError(
+                    f"模型连续两次未返回有效 JSON：{retry_error}"
+                ) from first_error
         return AnalysisResult(
             project=str(payload.get("project") or "未分类")[:100],
             project_type=str(payload.get("project_type") or "未识别")[:60],
@@ -184,18 +206,80 @@ class CompatibleActivityAnalyzer(ActivityAnalyzer):
 
     @staticmethod
     def _parse_json(text: str) -> dict[str, Any]:
-        cleaned = text.strip()
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+        """Extract the best JSON object from a model response.
+
+        Do not use greedy brace matching here: when a provider appends
+        explanations or a second JSON object, it merges both objects and causes
+        ``JSONDecodeError: Extra data``. ``raw_decode`` stops exactly at the end of
+        each valid JSON value, so surrounding text and later objects are harmless.
+        """
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise ValueError("模型返回内容为空")
+
+        expected_keys = {
+            "project",
+            "project_type",
+            "activity_type",
+            "task",
+            "action",
+            "result",
+            "blocker",
+            "confidence",
+            "sensitive",
+            "evidence",
+        }
+
+        def object_candidates(value: Any) -> list[dict[str, Any]]:
+            if isinstance(value, dict):
+                return [value]
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+            return []
+
+        # Fast path for a clean JSON response or a JSON array containing one object.
         try:
-            payload = json.loads(cleaned)
+            parsed = json.loads(cleaned)
         except json.JSONDecodeError:
-            match = re.search(r"\{.*\}", cleaned, flags=re.S)
-            if not match:
-                raise ValueError("模型未返回有效 JSON")
-            payload = json.loads(match.group(0))
-        if not isinstance(payload, dict):
-            raise ValueError("模型返回结果不是 JSON 对象")
+            parsed = None
+        direct = object_candidates(parsed)
+        if direct:
+            return max(direct, key=lambda item: len(expected_keys.intersection(item)))
+
+        decoder = json.JSONDecoder()
+        candidates: list[tuple[int, int, dict[str, Any]]] = []
+        seen: set[str] = set()
+
+        # Try every possible JSON object/array start. Invalid starts are skipped;
+        # valid values are decoded only up to their own closing bracket.
+        for match in re.finditer(r"[\{\[]", cleaned):
+            start = match.start()
+            try:
+                value, _ = decoder.raw_decode(cleaned[start:])
+            except json.JSONDecodeError:
+                continue
+            for candidate in object_candidates(value):
+                try:
+                    fingerprint = json.dumps(
+                        candidate,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                except (TypeError, ValueError):
+                    fingerprint = repr(candidate)
+                if fingerprint in seen:
+                    continue
+                seen.add(fingerprint)
+                score = len(expected_keys.intersection(candidate))
+                candidates.append((score, start, candidate))
+
+        if not candidates:
+            raise ValueError(f"模型未返回有效 JSON（响应长度：{len(cleaned)}）")
+
+        # Prefer the object that matches the requested schema most closely. For a
+        # tie, keep the earliest object because it is normally the primary answer.
+        _, _, payload = max(candidates, key=lambda item: (item[0], -item[1]))
         return payload
 
 
