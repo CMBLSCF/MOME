@@ -7,6 +7,7 @@ from typing import Any
 
 from app.analyzers.providers import PROVIDER_PRESETS, get_provider_preset
 from app.core.paths import settings_path
+from app.core.schedule import normalize_hhmm
 
 
 @dataclass(slots=True)
@@ -16,6 +17,13 @@ class AppConfig:
     min_window_stable_seconds: int = 20
     save_screenshots: bool = True
     screenshot_retention_days: int = 7
+
+    # Automatic capture schedule. Weekdays use datetime.weekday():
+    # Monday=0 ... Sunday=6. Manual capture remains available at any time.
+    schedule_enabled: bool = False
+    schedule_start_time: str = "09:00"
+    schedule_end_time: str = "18:00"
+    schedule_weekdays: list[int] = field(default_factory=lambda: [0, 1, 2, 3, 4])
 
     # LLM settings. llm_base_url remains editable so future providers and private gateways
     # can be added without changing the application code.
@@ -48,6 +56,18 @@ class AppConfig:
         self.idle_threshold_minutes = max(1, min(240, int(self.idle_threshold_minutes)))
         self.min_window_stable_seconds = max(0, min(300, int(self.min_window_stable_seconds)))
         self.screenshot_retention_days = max(0, min(365, int(self.screenshot_retention_days)))
+        self.schedule_enabled = bool(self.schedule_enabled)
+        self.schedule_start_time = normalize_hhmm(self.schedule_start_time, "09:00")
+        self.schedule_end_time = normalize_hhmm(self.schedule_end_time, "18:00")
+        normalized_weekdays: list[int] = []
+        for value in self.schedule_weekdays or []:
+            try:
+                day = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= day <= 6 and day not in normalized_weekdays:
+                normalized_weekdays.append(day)
+        self.schedule_weekdays = sorted(normalized_weekdays)
         self.auto_merge_minutes = max(0, min(240, int(self.auto_merge_minutes)))
         self.image_hash_threshold = max(0, min(64, int(self.image_hash_threshold)))
         self.llm_timeout_seconds = max(10, min(600, int(self.llm_timeout_seconds)))

@@ -210,6 +210,56 @@ class Database:
         with self.connect() as conn:
             conn.execute(f"UPDATE work_events SET {', '.join(pairs)} WHERE id = ?", values)
 
+    def automatic_screenshot_paths_since(self, started_at: datetime) -> list[str]:
+        cutoff = started_at.isoformat(timespec="seconds")
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT screenshot_path
+                FROM work_events
+                WHERE is_deleted = 0
+                  AND source = 'automatic'
+                  AND start_time >= ?
+                  AND screenshot_path != ''
+                """,
+                (cutoff,),
+            ).fetchall()
+        return [str(row["screenshot_path"]) for row in rows if row["screenshot_path"]]
+
+    def reconcile_automatic_idle_period(self, idle_started_at: datetime) -> int:
+        """Remove automatic observations made after input stopped.
+
+        The idle threshold is intentionally retrospective: after five minutes
+        without input, those five minutes are treated as non-working time.
+        Manual records are never changed.
+        """
+
+        cutoff = idle_started_at.isoformat(timespec="seconds")
+        updated_at = datetime.now().isoformat(timespec="seconds")
+        with self.connect() as conn:
+            truncated = conn.execute(
+                """
+                UPDATE work_events
+                SET end_time = ?, updated_at = ?
+                WHERE is_deleted = 0
+                  AND source = 'automatic'
+                  AND start_time < ?
+                  AND end_time > ?
+                """,
+                (cutoff, updated_at, cutoff, cutoff),
+            ).rowcount
+            removed = conn.execute(
+                """
+                UPDATE work_events
+                SET is_deleted = 1, updated_at = ?
+                WHERE is_deleted = 0
+                  AND source = 'automatic'
+                  AND start_time >= ?
+                """,
+                (updated_at, cutoff),
+            ).rowcount
+        return int(truncated or 0) + int(removed or 0)
+
     def soft_delete_event(self, event_id: int) -> None:
         self.update_event(event_id, is_deleted=True)
 

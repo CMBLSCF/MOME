@@ -11,9 +11,11 @@ from app.analyzers.factory import create_activity_analyzer
 from app.analyzers.local import LocalActivityAnalyzer
 from app.analyzers.providers import provider_label
 from app.collectors.active_window import ActiveWindowCollector
-from app.collectors.idle import idle_seconds
+from app.collectors.idle import IdleState, get_idle_state
 from app.collectors.screenshot import ScreenshotCollector
 from app.core.config import AppConfig, ConfigStore
+from app.core.paths import screenshots_dir
+from app.core.schedule import is_within_capture_schedule
 from app.db.database import Database
 from app.models import CaptureResult, WorkEvent
 from app.privacy import exclusion_reason
@@ -29,6 +31,7 @@ class CaptureService:
         self.screenshot_collector = ScreenshotCollector()
         self._paused = False
         self._lock = threading.Lock()
+        self._idle_lock = threading.Lock()
         self._last_window_signature = ""
         self._last_window_changed_at = datetime.now()
 
@@ -43,6 +46,58 @@ class CaptureService:
         self._paused = not self._paused
         return self._paused
 
+    def get_idle_state(self) -> IdleState:
+        return get_idle_state()
+
+    def reconcile_idle_period(
+        self,
+        idle_state: IdleState,
+        now: datetime | None = None,
+    ) -> int:
+        """Remove automatic records produced since the latest user input."""
+
+        if not idle_state.supported:
+            return 0
+        current = now or datetime.now()
+        idle_started_at = (
+            current - timedelta(seconds=max(0.0, idle_state.seconds))
+        ).replace(microsecond=0)
+        # Run this reconciliation on every idle-state check. A capture worker may
+        # have started just before the threshold and finish after the first cleanup.
+        with self._idle_lock:
+            screenshot_paths = self.db.automatic_screenshot_paths_since(idle_started_at)
+            affected = self.db.reconcile_automatic_idle_period(idle_started_at)
+            root = screenshots_dir().resolve()
+            for raw_path in screenshot_paths:
+                try:
+                    path = Path(raw_path).expanduser().resolve()
+                    if path.is_relative_to(root):
+                        path.unlink(missing_ok=True)
+                except (OSError, RuntimeError, ValueError):
+                    logger.warning("Could not remove idle screenshot: %s", raw_path)
+            return affected
+
+    def clear_idle_period(self) -> None:
+        # Kept as a small compatibility hook for the UI. No persistent idle
+        # marker is needed because reconciliation is intentionally idempotent.
+        return None
+
+    def _automatic_idle_block(self, config: AppConfig) -> CaptureResult | None:
+        idle_state = self.get_idle_state()
+        if not idle_state.supported:
+            logger.warning("Idle detection unavailable: %s", idle_state.error)
+            return CaptureResult(
+                "idle_unavailable",
+                "无法确认电脑是否空闲，为避免误记录，自动采集已暂停",
+            )
+        if idle_state.seconds >= config.idle_threshold_minutes * 60:
+            self.reconcile_idle_period(idle_state)
+            return CaptureResult(
+                "idle",
+                f"已连续 {int(idle_state.seconds // 60)} 分钟无操作，自动记录已暂停",
+            )
+        return None
+
     def capture_once(self, manual: bool = False) -> CaptureResult:
         if not self._lock.acquire(blocking=False):
             return CaptureResult("busy", "已有采集任务正在运行")
@@ -51,8 +106,12 @@ class CaptureService:
             config = self.config_store.load()
             if self._paused and not manual:
                 return CaptureResult("paused", "记录已暂停")
-            if not manual and idle_seconds() >= config.idle_threshold_minutes * 60:
-                return CaptureResult("idle", "用户处于空闲状态，本次未记录")
+            if not manual and not is_within_capture_schedule(config):
+                return CaptureResult("outside_schedule", "当前不在设定的自动记录时间内")
+            if not manual:
+                idle_block = self._automatic_idle_block(config)
+                if idle_block:
+                    return idle_block
 
             window = self.window_collector.get()
             reason = exclusion_reason(window, config)
@@ -76,6 +135,12 @@ class CaptureService:
             screenshot_path, image = self.screenshot_collector.capture(window)
             current_hash = str(imagehash.phash(image))
             latest = self.db.latest_event()
+
+            if not manual:
+                idle_block = self._automatic_idle_block(config)
+                if idle_block:
+                    screenshot_path.unlink(missing_ok=True)
+                    return idle_block
 
             if (
                 not manual
@@ -102,6 +167,12 @@ class CaptureService:
                 analysis.evidence.append(f"云端分析失败，已回退本地规则：{analysis_error}")
                 analysis.confidence = min(analysis.confidence, 0.45)
                 analyzer_name = "本地规则（云端失败回退）"
+
+            if not manual:
+                idle_block = self._automatic_idle_block(config)
+                if idle_block:
+                    screenshot_path.unlink(missing_ok=True)
+                    return idle_block
 
             stored_path = str(screenshot_path)
             if analysis.sensitive or not config.save_screenshots:

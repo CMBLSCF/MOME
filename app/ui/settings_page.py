@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QThreadPool, QUrl, Signal
+from PySide6.QtCore import QThreadPool, QTime, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -52,10 +53,57 @@ class SettingsPage(QWidget):
         self.notifications = QCheckBox("显示系统托盘通知")
         self.start_minimized = QCheckBox("启动时最小化到托盘")
 
+        self.schedule_enabled = QCheckBox("仅在指定时间自动记录")
+        self.schedule_enabled.toggled.connect(self.refresh_schedule_controls)
+        self.schedule_start = QTimeEdit()
+        self.schedule_start.setDisplayFormat("HH:mm")
+        self.schedule_start.setTime(QTime(9, 0))
+        self.schedule_end = QTimeEdit()
+        self.schedule_end.setDisplayFormat("HH:mm")
+        self.schedule_end.setTime(QTime(18, 0))
+
+        weekday_row = QHBoxLayout()
+        self.weekday_checks: list[QCheckBox] = []
+        for label in ("周一", "周二", "周三", "周四", "周五", "周六", "周日"):
+            checkbox = QCheckBox(label)
+            self.weekday_checks.append(checkbox)
+            weekday_row.addWidget(checkbox)
+        weekday_row.addStretch()
+        self.weekday_widget = QWidget()
+        self.weekday_widget.setLayout(weekday_row)
+
+        time_row = QHBoxLayout()
+        time_row.setContentsMargins(0, 0, 0, 0)
+        time_row.addWidget(QLabel("开始"))
+        time_row.addWidget(self.schedule_start)
+        time_row.addSpacing(12)
+        time_row.addWidget(QLabel("结束"))
+        time_row.addWidget(self.schedule_end)
+        time_row.addStretch()
+        self.schedule_time_widget = QWidget()
+        self.schedule_time_widget.setLayout(time_row)
+
+        self.schedule_note = QLabel(
+            "结束时间早于开始时间时按跨夜班次处理；开始和结束相同表示所选日期全天。"
+            "“立即记录”不受时间限制。"
+        )
+        self.schedule_note.setWordWrap(True)
+        self.schedule_note.setStyleSheet("color: #526175;")
+
         collection_box = QGroupBox("采集")
         collection_form = QFormLayout(collection_box)
         collection_form.addRow("采集间隔", self.interval)
+        collection_form.addRow(self.schedule_enabled)
+        collection_form.addRow("记录日期", self.weekday_widget)
+        collection_form.addRow("记录时段", self.schedule_time_widget)
+        collection_form.addRow(self.schedule_note)
         collection_form.addRow("空闲暂停阈值", self.idle)
+        idle_note = QLabel(
+            "达到阈值后将停止自动采集，并把最后一次键盘或鼠标操作之后产生的自动记录从工作时间中移除；“立即记录”不受限制。"
+        )
+        idle_note.setWordWrap(True)
+        idle_note.setStyleSheet("color: #526175;")
+        collection_form.addRow(idle_note)
         collection_form.addRow("窗口稳定时间", self.stable)
         collection_form.addRow("截图保留时间", self.retention)
         collection_form.addRow(self.save_screenshots)
@@ -165,6 +213,12 @@ class SettingsPage(QWidget):
         layout.addLayout(buttons)
         layout.addStretch()
         self.load()
+
+    def refresh_schedule_controls(self) -> None:
+        enabled = self.schedule_enabled.isChecked()
+        self.weekday_widget.setEnabled(enabled)
+        self.schedule_time_widget.setEnabled(enabled)
+        self.schedule_note.setEnabled(enabled)
 
     def current_provider(self) -> str:
         return str(self.provider.currentData() or "local")
@@ -318,6 +372,12 @@ class SettingsPage(QWidget):
             self.save_screenshots.setChecked(config.save_screenshots)
             self.notifications.setChecked(config.show_notifications)
             self.start_minimized.setChecked(config.start_minimized)
+            self.schedule_enabled.setChecked(config.schedule_enabled)
+            self.schedule_start.setTime(QTime.fromString(config.schedule_start_time, "HH:mm"))
+            self.schedule_end.setTime(QTime.fromString(config.schedule_end_time, "HH:mm"))
+            selected_weekdays = set(config.schedule_weekdays)
+            for day, checkbox in enumerate(self.weekday_checks):
+                checkbox.setChecked(day in selected_weekdays)
 
             index = self.provider.findData(config.llm_provider)
             self.provider.setCurrentIndex(max(index, 0))
@@ -340,6 +400,7 @@ class SettingsPage(QWidget):
             )
         finally:
             self._loading = False
+        self.refresh_schedule_controls()
         self.on_provider_changed_after_load(config)
 
     def on_provider_changed_after_load(self, config: AppConfig) -> None:
@@ -373,18 +434,28 @@ class SettingsPage(QWidget):
                 rules.append({"contains": keyword.strip(), "project": project.strip()})
 
         provider = self.current_provider()
+        current = self.config_store.load()
+        schedule_weekdays = [
+            day for day, checkbox in enumerate(self.weekday_checks) if checkbox.isChecked()
+        ]
         config = AppConfig(
             capture_interval_minutes=self.interval.value(),
             idle_threshold_minutes=self.idle.value(),
             min_window_stable_seconds=self.stable.value(),
             save_screenshots=self.save_screenshots.isChecked(),
             screenshot_retention_days=self.retention.value(),
+            schedule_enabled=self.schedule_enabled.isChecked(),
+            schedule_start_time=self.schedule_start.time().toString("HH:mm"),
+            schedule_end_time=self.schedule_end.time().toString("HH:mm"),
+            schedule_weekdays=schedule_weekdays,
             llm_provider=provider,
             llm_model=self.model.currentText().strip(),
             llm_base_url=self.base_url.text().strip(),
             llm_supports_vision=self.supports_vision.isChecked(),
             llm_timeout_seconds=self.timeout.value(),
             cloud_image_upload_enabled=self.cloud_upload.isChecked(),
+            auto_merge_minutes=current.auto_merge_minutes,
+            image_hash_threshold=current.image_hash_threshold,
             excluded_processes=[x.strip() for x in self.excluded_processes.toPlainText().splitlines() if x.strip()],
             excluded_window_keywords=[x.strip() for x in self.excluded_keywords.toPlainText().splitlines() if x.strip()],
             project_rules=rules,
@@ -392,6 +463,8 @@ class SettingsPage(QWidget):
             show_notifications=self.notifications.isChecked(),
         )
         try:
+            if config.schedule_enabled and not config.schedule_weekdays:
+                raise ValueError("启用定时记录后，请至少选择一个记录日期。")
             if provider != "local" and not config.llm_model:
                 raise ValueError("请选择或输入模型名称。")
             if provider != "local" and not config.llm_base_url:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 
 from PySide6.QtCore import Qt, QThreadPool, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
 from app.analyzers.providers import provider_label
 from app.collectors.retention import cleanup_old_screenshots
 from app.core.config import ConfigStore
+from app.core.schedule import capture_schedule_description, is_within_capture_schedule
 from app.db.database import Database
 from app.services.capture_service import CaptureService
 from app.services.event_service import EventService
@@ -40,6 +42,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"WorkLog Agent {__version__}")
         self.resize(1180, 760)
         self._allow_close = False
+        self._last_schedule_active: bool | None = None
+        self._last_idle_active: bool | None = None
         self.thread_pool = QThreadPool.globalInstance()
         self._workers: set[FunctionWorker] = set()
 
@@ -84,10 +88,17 @@ class MainWindow(QMainWindow):
         self.settings_page.settings_saved.connect(self.apply_settings)
 
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(lambda: self.start_capture(manual=False))
-        self.apply_settings()
+
+        self.schedule_timer = QTimer(self)
+        self.schedule_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.schedule_timer.setInterval(10_000)
+        self.schedule_timer.timeout.connect(lambda: self.refresh_recording_state(trigger_capture=True))
 
         self.tray_icon = self._create_tray()
+        self.apply_settings()
+        self.schedule_timer.start()
         self.tray_icon.show()
         self._apply_style()
 
@@ -136,32 +147,100 @@ class MainWindow(QMainWindow):
     def apply_settings(self) -> None:
         config = self.config_store.load()
         self.timer.setInterval(config.capture_interval_minutes * 60 * 1000)
-        if not self.capture_service.paused:
-            self.timer.start()
         if config.llm_provider == "local":
             mode = "本地规则"
         elif config.cloud_image_upload_enabled and config.llm_supports_vision:
             mode = f"{provider_label(config.llm_provider)} / {config.llm_model}（截图+总结）"
         else:
             mode = f"本地规则分析截图；{provider_label(config.llm_provider)} / {config.llm_model} 仅用于总结"
+        self.refresh_recording_state(trigger_capture=False)
         self.statusBar().showMessage(
-            f"采集间隔 {config.capture_interval_minutes} 分钟；当前生效：{mode}"
+            f"{capture_schedule_description(config)}；采集间隔 {config.capture_interval_minutes} 分钟；"
+            f"当前生效：{mode}"
         )
+
+    def refresh_recording_state(self, trigger_capture: bool = False) -> None:
+        config = self.config_store.load()
+        schedule_active = is_within_capture_schedule(config, datetime.now())
+        previous_schedule_active = self._last_schedule_active
+        self._last_schedule_active = schedule_active
+
+        if self.capture_service.paused:
+            self.timer.stop()
+            self.status_label.setText("已手动暂停")
+            self.pause_button.setText("继续记录")
+            self.tray_pause_action.setText("继续记录")
+            return
+
+        self.pause_button.setText("暂停记录")
+        self.tray_pause_action.setText("暂停记录")
+        if not schedule_active:
+            self.timer.stop()
+            self.status_label.setText("非记录时段")
+            self._last_idle_active = None
+            if trigger_capture and previous_schedule_active is True:
+                self.statusBar().showMessage("已离开设定的记录时间，自动记录已关闭。", 8000)
+            return
+
+        idle_state = self.capture_service.get_idle_state()
+        if not idle_state.supported:
+            self.timer.stop()
+            self.status_label.setText("空闲检测异常，已安全暂停")
+            self._last_idle_active = None
+            if trigger_capture:
+                self.statusBar().showMessage(
+                    f"无法读取电脑空闲时间，已停止自动记录：{idle_state.error}",
+                    8000,
+                )
+            return
+
+        idle_active = idle_state.seconds >= config.idle_threshold_minutes * 60
+        previous_idle_active = self._last_idle_active
+        self._last_idle_active = idle_active
+        if idle_active:
+            self.timer.stop()
+            affected = self.capture_service.reconcile_idle_period(idle_state)
+            idle_minutes = max(config.idle_threshold_minutes, int(idle_state.seconds // 60))
+            self.status_label.setText(f"空闲暂停（{idle_minutes} 分钟无操作）")
+            if affected:
+                self.timeline_page.refresh()
+            if trigger_capture and previous_idle_active is not True:
+                self.statusBar().showMessage(
+                    "达到空闲暂停阈值，已停止采集，并清理本次空闲期间产生的自动记录。",
+                    8000,
+                )
+            return
+
+        self.capture_service.clear_idle_period()
+        if not self.timer.isActive():
+            self.timer.start()
+        self.status_label.setText("正在记录")
+
+        if trigger_capture and previous_idle_active is True:
+            self.statusBar().showMessage("检测到电脑操作，自动记录已恢复。", 8000)
+        elif trigger_capture and previous_schedule_active is False:
+            self.statusBar().showMessage("已进入设定的记录时间，自动记录已开启。", 8000)
+            self.start_capture(manual=False)
 
     def toggle_pause(self) -> None:
         paused = self.capture_service.toggle_paused()
         if paused:
-            self.timer.stop()
-            self.status_label.setText("已暂停")
-            self.pause_button.setText("继续记录")
-            self.tray_pause_action.setText("继续记录")
+            self.refresh_recording_state(trigger_capture=False)
+            self.statusBar().showMessage("已手动暂停自动记录。", 8000)
         else:
-            self.apply_settings()
-            self.status_label.setText("正在记录")
-            self.pause_button.setText("暂停记录")
-            self.tray_pause_action.setText("暂停记录")
+            self.refresh_recording_state(trigger_capture=False)
+            config = self.config_store.load()
+            if is_within_capture_schedule(config):
+                self.statusBar().showMessage("已继续自动记录。", 8000)
+            else:
+                self.statusBar().showMessage("已取消手动暂停；到达设定时间后将自动开始记录。", 8000)
 
     def start_capture(self, manual: bool) -> None:
+        if not manual:
+            config = self.config_store.load()
+            if self.capture_service.paused or not is_within_capture_schedule(config):
+                self.refresh_recording_state(trigger_capture=False)
+                return
         self.statusBar().showMessage("正在采集并分析当前工作……")
         worker = FunctionWorker(self.capture_service.capture_once, manual)
         worker.signals.result.connect(self.on_capture_result)
@@ -170,6 +249,9 @@ class MainWindow(QMainWindow):
 
     def on_capture_result(self, result) -> None:
         self.statusBar().showMessage(result.message, 8000)
+        if result.status in {"idle", "idle_unavailable"}:
+            self.refresh_recording_state(trigger_capture=False)
+            self.timeline_page.refresh()
         if result.status in {"created", "extended"}:
             self.timeline_page.refresh()
             config = self.config_store.load()
